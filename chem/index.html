@@ -3039,9 +3039,11 @@ function trkState(t){
   // due list (plain, "Tomorrow") the day before, yellow on the day, red after. "Not yet" put-offs don't apply to feeders.
   if (Fo && Fo.emptyAt && Fo.lastFill && dayOfMs(Fo.lastFill) >= ev.day) {
     var today0 = todayCentral(), due0 = dayOfMs(Fo.emptyAt), k0 = daysBetween(today0, due0);
+    var cf = Fo === DATA.feeder ? calFcDue(due0, calFcPlan(), today0) : null;   // cal-hypo: free chlorine decides (2026-12-03)
+    if (cf) due0 = cf.due;
     var sp0 = Math.max(1, daysBetween(ev.day, due0));
-    return {lv: k0 < 0 ? 'red' : k0 === 0 ? 'yellow' : k0 === 1 ? 'soon' : 'green', d: daysBetween(ev.day, today0), dd: daysBetween(ev.day, today0),
-      span: sp0, anchor: ev.day, due: due0, feed: true};
+    return {lv: cf ? cf.lv : k0 < 0 ? 'red' : k0 === 0 ? 'yellow' : k0 === 1 ? 'soon' : 'green', d: daysBetween(ev.day, today0), dd: daysBetween(ev.day, today0),
+      span: sp0, anchor: ev.day, due: due0, feed: true, wk: !!(cf && cf.wk), fcTest: !!(cf && cf.fcTest)};
   }
   // Put off ("Not yet", t.post from the Job checks tab): the schedule runs as if it was last done (due day - Warn), so
   // yellow / red / "N days late" all count from the new due day. d = days since it was really done; dd = days into the schedule.
@@ -3094,8 +3096,10 @@ function trkDoneWord(t){ return t.type === 'slow' ? 'Filled' : t.type === 'produ
 function trkDue(t, s, ev){
   if (!ev || s.lv === 'none' || s.d === null) return null;
   var span = trkSpan(t, s), left = span - s.dd, word;
-  if (s.lv === 'red') word = -left > 0 ? -left + (left === -1 ? ' day late' : ' days late') : 'Late';
+  if (s.fcTest) word = 'Test FC';
+  else if (s.lv === 'red') word = -left > 0 ? -left + (left === -1 ? ' day late' : ' days late') : 'Late';
   else if (s.lv === 'yellow') word = 'Due now';
+  else if (s.wk) word = 'Not this week';
   else word = left === 1 ? 'Due tomorrow' : 'Due in ' + left + ' days';
   return {word: word, day: trkDay(s.due), ago: trkDoneWord(t) + ' ' + agoText(s.d).toLowerCase()};
 }
@@ -3211,6 +3215,8 @@ function jobNext(t){
   if (s.off) return {txt: 'Feeder off', lv: 'none', day: 'since ' + fmtDay(dayOfMs(s.off), false)};
   if (span == null || !s.due) return {txt: 'No schedule', lv: 'none', day: ''};
   var k = daysBetween(today, s.due), late = s.dd - span, day = k <= 6 && k >= -6 ? fmtDayLong(s.due).replace(/, \d{4}$/, '') : fmtDay(s.due, false);
+  if (s.fcTest) return {txt: 'Test FC', lv: 'yellow', day: 'feeder probably empty'};
+  if (s.wk && s.lv === 'green') return {txt: 'Not this week', lv: 'green', day: 'FC good all week'};
   if (s.lv === 'red') return {txt: late >= 1 ? late + (late === 1 ? ' day late' : ' days late') : 'Late', lv: 'red', day: 'was due ' + day};
   if (s.lv === 'yellow') return {txt: 'Due now', lv: 'yellow', day: 'due ' + day};
   if (s.lv === 'soon') return {txt: 'Tomorrow', lv: 'none', day: 'due ' + day};
@@ -3266,6 +3272,52 @@ function feedState(F){
   return F.emptyAt <= now ? {empty: true, day: day, level: 0} : {empty: false, left: (F.emptyAt - now) / DAYMS, day: day, level: lvl};
 }
 function dayOfMs(ms){ var d = new Date(ms - 5 * 3600000); return d.toISOString().slice(0, 10); }   // Central (CDT; an hour off in winter is fine here)
+/* ---- Cal-hypo fill by FC (2026-12-03, Camelo: "I don't need it while free chlorine is good"). Once the feeder is
+ *  probably empty, the fill is due the day before the FC forecast drops under the bottom of the green range (the Now
+ *  view's model: last FC test + what was added since + sun and steady use, the feeder's own release included; a week
+ *  ahead at most). Never before the feeder's own run-out day. Notify.gs nfyCalFc_ / nfyCalDue_ do the same. */
+var calFcMemo = null;
+/** {lo, last, stale} or {lo, last, now (FC ≈ now), below (now under lo), under (ms the forecast drops under lo, null = not
+ *  within a week)}; null without a running cal-hypo feeder with a run-out day, an FC test or a green FC range. */
+function calFcPlan(){
+  var F = DATA.feeder; if (!F || F.offNow || !F.emptyAt) return null;
+  var g = nowGreen('FC'), last = nowTests('fc').pop(); if (!g || !isFinite(g.lo) || !last) return null;
+  var now = Date.now(), key = (DATA.tests || []).length + '|' + (DATA.chems || []).length + '|' + F.emptyAt + '|' + last.ms + '|' + (nowWx ? nowWx.at : 0) + '|' + Math.floor(now / (10 * 60000));
+  if (calFcMemo && calFcMemo.key === key) return calFcMemo.p;
+  nowWeather();                                                    // sun for the forecast (a clear-sky guess until it comes)
+  var p = {lo: g.lo, last: last};
+  if ((now - last.ms) / HR > NOW_SURE_H.fc) p.stale = true;        // over 2 days since the last FC test: too unsure to go by
+  else {
+    var cs = nowChems(), m = nowFcModel(cs), path = nowFcRun(last.fc, nowFcSteps(cs, last.ms, now + 7 * DAYMS), m.al, m.be, true).path;
+    var cur = last.fc; path.forEach(function(x){ if (x.ms <= now) cur = x.v; });
+    p.now = cur; p.below = cur < g.lo;
+    var hit = p.below ? null : path.filter(function(x){ return x.ms > now && x.v < g.lo; })[0];
+    p.under = p.below ? now : hit ? hit.ms : null;
+  }
+  calFcMemo = {key: key, p: p};
+  return p;
+}
+/** When the cal-hypo fill is due by FC: {due, lv, wk (FC good all week), fcTest (empty, FC test too old)}, or null (the
+ *  plain run-out rule). emptyDay = the feeder's run-out day; nothing changes until it is a day off. */
+function calFcDue(emptyDay, p, today){
+  if (!p || daysBetween(today, emptyDay) > 1) return null;
+  if (p.stale) return daysBetween(today, emptyDay) <= 0 ? {due: today, lv: 'yellow', fcTest: true} : null;
+  var need = p.under ? dayOfMs(p.under - DAYMS) : addDays(today, 8), due = need > emptyDay ? need : emptyDay;
+  var k = daysBetween(today, due);
+  return {due: due, wk: !p.under, lv: k <= 0 ? (p.below && emptyDay <= today ? 'red' : 'yellow') : k === 1 ? 'soon' : 'green'};
+}
+/** One line on the cal-hypo feeder's FC, for its popover (once it is a day from empty). */
+function calFcHtml(){
+  var F = DATA.feeder, p = F && F.emptyAt ? calFcPlan() : null, today = todayCentral();
+  if (!p || daysBetween(today, dayOfMs(F.emptyAt)) > 1) return '';
+  var lo = fmtNum(p.lo), txt;
+  if (p.stale) txt = 'No FC test in the last 2 days: test FC to know when it needs filling.';
+  else if (p.below) txt = 'FC ≈' + nowFmt('fc', p.now) + ' is under ' + lo + ': fill it now.';
+  else if (!p.under) txt = 'FC ≈' + nowFmt('fc', p.now) + ' and forecast to stay over ' + lo + ' all week: no need to fill yet.';
+  else { var need = dayOfMs(p.under - DAYMS); txt = 'FC ≈' + nowFmt('fc', p.now) + ', forecast under ' + lo + ' around ' + esc(nowClock(Math.round(p.under / HR) * HR)) +
+    (need > today ? ': fill by ' + esc(jobShort(need)) + '.' : ': fill today.'); }
+  return '<span class="m">' + txt + ' <small>(Free chlorine decides when an empty feeder needs filling.)</small></span>';
+}
 function feedLeftHtml(st){
   if (!st) return '';
   if (st.off) return '<b>⏸ Feeder off since ' + esc(runWhen(st.since)) + '</b><span class="m">' + (isNum(st.wait) && st.wait > 0 ? 'About ' + Math.round(st.wait * 100) + '% of the last fill is waiting in it. ' : '') + 'Not due until it’s back on.</span>';
@@ -3283,6 +3335,7 @@ function acidLineHtml(){
 function feedLineHtml(){
   var F = DATA.feeder, st = feedState();
   var h = '<div class="jfeed">' + feedLeftHtml(st);
+  h += calFcHtml();
   h += '<span class="m">About ' + fmtNum(F.lbDay) + ' lb chlorine a day (FC +' + fmtNum(Math.round(F.ppmDay * 10) / 10) + ' a day) · a full load lasts about ' + fmtNum(Math.round(F.days * 10) / 10) + ' days</span>';
   if (isMgr()) h += '<button type="button" class="trkebtn" data-jfeed="1">Feeder settings…</button>';
   return h + '</div>';
@@ -3469,7 +3522,7 @@ function renderJobs(ts){
   var shown = due.length > 3 ? due.slice(0, 2) : due;
   var rows = shown.map(function(i){
     var t = ts[i], s = trkState(t), red = t.err || s.lv === 'red', soon = !red && s.lv === 'soon', n = late(t);
-    var st = t.err ? 'Check setting' : red ? (n >= 1 ? n + (n === 1 ? ' day late' : ' days late') : 'Late') : soon ? 'Tomorrow' : 'Due now';
+    var st = t.err ? 'Check setting' : s.fcTest ? 'Test FC' : red ? (n >= 1 ? n + (n === 1 ? ' day late' : ' days late') : 'Late') : soon ? 'Tomorrow' : 'Due now';
     var lc = red ? 'red' : soon ? 'soon' : 'yellow';         // soon (a feeder runs out tomorrow): listed, but plain - not yellow until the day
     return '<button type="button" class="jrow lv-' + lc + '" data-ti="' + i + '"><span class="dot" aria-hidden="true"></span><b>' + esc(trkJob(t)) + '</b><span class="st jpill lv-' + (soon ? 'none' : lc) + '">' + esc(st) + '</span></button>';
   });
@@ -3477,22 +3530,26 @@ function renderJobs(ts){
   $('jobs').innerHTML = rows.join('');
   $('jobs').hidden = !rows.length;
   // Next: the soonest job that is not due yet (main ones only)
-  var best = null, names = [];
+  var best = null, names = [], allWk = true;
   ord.main.forEach(function(i){
     var t = ts[i], s = trkState(t), span = trkSpan(t, s);
     if (t.err || s.lv !== 'green' || s.d == null || span == null) return;
     var left = span - s.dd;
-    if (best === null || left < best){ best = left; names = [trkJob(t)]; } else if (left === best) names.push(trkJob(t));
+    if (best === null || left < best){ best = left; names = [trkJob(t)]; allWk = !!s.wk; } else if (left === best){ names.push(trkJob(t)); allWk = allWk && !!s.wk; }
   });
   var lines = [];
   all.forEach(function(i){
     var fe = jobFeedState(ts[i]);
     if (fe && fe.off) lines.push('<div class="jline"><span>⏸ ' + (feedJob(ts[i]) ? 'Cal-hypo' : 'Acid') + ' feeder off since ' + esc(trkDay(dayOfMs(fe.since))) + '</span></div>');
-    if (fe && fe.empty && due.indexOf(i) < 0) lines.push('<div class="jline"><span>' + (feedJob(ts[i]) ? 'Cal-hypo' : 'Acid') + ' feeder probably empty since ' + esc(trkDay(fe.day)) + '</span></div>');
+    if (fe && fe.empty && due.indexOf(i) < 0) {
+      var cp = feedJob(ts[i]) ? calFcPlan() : null;            // cal-hypo empty but FC good (2026-12-03): say so, no reminder
+      lines.push('<div class="jline"><span>' + (feedJob(ts[i]) ? 'Cal-hypo' : 'Acid') + ' feeder probably empty since ' + esc(trkDay(fe.day)) +
+        (cp && !cp.stale && !cp.below ? ' · FC ≈' + nowFmt('fc', cp.now) + ' is fine without it' : '') + '</span></div>');
+    }
   });
   if (!rows.length && all.length) lines.push('<div class="jline"><span><span class="ok">✓</span> <b>All jobs done</b></span></div>');
   // one row per job; "Next:" only on the first, the others line up under it (2026-11-02)
-  names.forEach(function(n, k){ lines.push('<div class="jline jnext"><span class="jnl"' + (k ? ' aria-hidden="true"' : '') + '>Next:</span><span class="jnn">' + esc(n) + '</span><span class="jnt">' + (best <= 1 ? 'tomorrow' : 'in ' + best + ' days') + '</span></div>'); });
+  names.forEach(function(n, k){ lines.push('<div class="jline jnext"><span class="jnl"' + (k ? ' aria-hidden="true"' : '') + '>Next:</span><span class="jnn">' + esc(n) + '</span><span class="jnt">' + (allWk ? 'not this week' : best <= 1 ? 'tomorrow' : 'in ' + best + ' days') + '</span></div>'); });
   $('jlines').innerHTML = lines.join('');
   return !!(rows.length || lines.length);
 }
@@ -3506,15 +3563,15 @@ function renderTestsDue(ts){
   function pos(t){ var k = TEST_ORDER.indexOf(String(t.name).trim().toLowerCase()); return k < 0 ? 99 : k; }
   idx.sort(function(a, b){ return pos(ts[a]) - pos(ts[b]) || a - b; });
   el.innerHTML = idx.map(function(i){
-    var t = ts[i], s = trkState(t), lv = t.err ? 'red' : s.lv, txt, sh, done = false;
+    var t = ts[i], s = trkState(t), lv = t.err ? 'red' : s.lv, txt, sh, done = false, tmrw = false;
     function md(d){ var p = d.split('-'); return (+p[1]) + '/' + (+p[2]); }
     if (t.err) { txt = 'Check setting'; sh = 'Check'; }
     else if (s.d === null) { txt = 'No test yet'; sh = 'None'; }
     else if (lv === 'red'){ var n = daysBetween(s.due, today); txt = n >= 1 ? n + (n === 1 ? ' day late' : ' days late') : 'Late'; sh = n >= 1 ? n + 'd late' : 'Late'; }
-    else if (lv === 'yellow'){ var k = daysBetween(today, s.due); txt = k <= 0 ? 'Due today' : k === 1 ? 'Tomorrow' : fmtDay(s.due, false); sh = k <= 0 ? 'Today' : k === 1 ? 'Tmrw' : md(s.due); }
+    else if (lv === 'yellow'){ var k = daysBetween(today, s.due); txt = k <= 0 ? 'Due today' : k === 1 ? 'Tomorrow' : fmtDay(s.due, false); sh = k <= 0 ? 'Today' : k === 1 ? 'Tmrw' : md(s.due); tmrw = k >= 1; }
     else if (t.warn <= 1){ txt = '✓ today'; sh = '✓'; done = true; }
     else { txt = fmtDay(s.due, false); sh = md(s.due); }
-    return '<button type="button" class="tdc lv-' + lv + (done ? ' done' : '') + '" data-ti="' + i + '" aria-label="' + esc(t.name + ': ' + txt) + '"><b>' + esc(t.name) + '</b>' +
+    return '<button type="button" class="tdc lv-' + lv + (done ? ' done' : '') + (tmrw ? ' tmrw' : '') + '" data-ti="' + i + '" aria-label="' + esc(t.name + ': ' + txt) + '"><b>' + esc(t.name) + '</b>' +
       '<span class="s"><span class="sl">' + esc(txt) + '</span><span class="ss">' + esc(sh) + '</span></span></button>';
   }).join('');
   el.hidden = !idx.length;
@@ -3824,7 +3881,7 @@ function nowWeather(){
       try { localStorage.setItem('nowWx', JSON.stringify(nowWx)); } catch(e){}
     })
     .catch(function(){ nowWx = {at: Date.now(), fail: true}; })
-    .then(function(){ nowWxBusy = false; nowCache = null; if (nowView) renderNow(); });
+    .then(function(){ nowWxBusy = false; nowCache = null; if (nowView) renderNow(); if (calFcMemo) { calFcMemo = null; if (unlocked) { renderTrackers(); upState(); } } });
 }
 /** Open-Meteo's value for the hour ending at ms (sun is the average over that hour), or null. */
 function nowWxAt(arr, ms){
@@ -5153,10 +5210,11 @@ function nowFutAt(hit, clientX, idx){
   window.addEventListener('resize', function(){ if (!nowView) return; clearTimeout(rt); rt = setTimeout(function(){ var b = $('now'); if (b && Math.min(b.clientWidth, 900) !== nowW) renderNow(); }, 150); });
 })();
 
-/** Top-card trial: how the Coming up box stands, from what it shows (r = something late, y = something due now, g = all fine). */
+/** Top-card trial: how the Coming up box stands, from what it shows (r = something late, y = something due now, g = all fine).
+ *  A test due tomorrow colors only its own box (2026-11-02). */
 function upState(){
   var b = document.querySelector('.upbox'); if (!b) return;
-  var red = b.querySelector('.jrow.lv-red, .tdc.lv-red'), due = b.querySelector('.jrow.lv-yellow, .tdc.lv-yellow');
+  var red = b.querySelector('.jrow.lv-red, .tdc.lv-red'), due = b.querySelector('.jrow.lv-yellow, .tdc.lv-yellow:not(.tmrw)');
   b.setAttribute('data-st', red ? 'r' : due ? 'y' : 'g');
 }
 function renderAll(){
